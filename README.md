@@ -31,8 +31,6 @@ Wiring notes (summary):
 - NeoPixel data -> GPIO27 (use a level shifter if required)
 - Rotary encoder -> CLK: GPIO25, DT: GPIO33, SW/KEY: GPIO32
 
-If you prefer PlatformIO, place the sketch in `src/main.ino` and configure a project for `esp32dev`.
-
 ## CAN Frames & Decoding
 The firmware expects these CAN message IDs and decodes fields as shown below.
 
@@ -73,3 +71,12 @@ From each sensor's BLE manufacturer data:
 
 ## Display Modes & Controls
 Turning the rotary encoder cycles through display pages: RPM, Speed, Coolant, Accelerator, TPMS, Brake, Steering. A long press (3s) on the encoder button opens a settings menu (start RPM, redline, LED brightness, LED direction, flash speed, and a toggle to show/hide the brake & steering pages), with values saved to flash and restored on boot.
+
+## 3D Printed Parts
+- **Screen housing** — mounts the SSD1306 OLED, printed to fit a 3D scan of the dash cavity. 
+- **LED diffuser** — diffuses the WS2812 shift-light strip for even light spread. 
+Printed in PETG on a Bambu Lab A1. Recommended settings: 0.16mm layer height, 3 walls, 20% infill.
+
+https://github.com/user-attachments/assets/3c2a652c-353d-43b9-ad7c-e4669d6e1302
+
+
