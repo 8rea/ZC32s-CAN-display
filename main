@@ -1,0 +1,902 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <mcp2515.h>
+#include <Adafruit_NeoPixel.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Preferences.h>
+#include <BLEDevice.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Traceability & Settings
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+#define HW_VERSION "v1.0"
+#define SW_VERSION "v1.0"
+bool showExtras = true; // Toggles Steer and Brake pages
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Pin Definitions
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+#define CAN_CS     5
+#define SPI_SCK    18
+#define SPI_MISO   19
+#define SPI_MOSI   23
+
+#define LED_PIN    27
+#define NUM_LEDS    8
+
+#define ENC_CLK   25
+#define ENC_DT    33
+#define ENC_SW    32
+
+#define PIN_OLED_SDA  22
+#define PIN_OLED_SCL  21
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// CAN IDs
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+#define ACCEL_CAN_ID     0x122
+#define RPM_CAN_ID       0x124
+#define WHEEL_CAN_ID     0x1B8
+#define COOLANT_CAN_ID   0x310
+#define STEERING_CAN_ID  0x119
+#define BRAKE_CAN_ID     0x1AF
+
+#define STEERING_RAW_RIGHT  27808
+#define STEERING_RAW_CENTER 32768
+#define STEERING_RAW_LEFT   37792
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// MCP2515
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+struct can_frame canMsg;
+MCP2515 CAN0(CAN_CS);
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// TPMS BLE
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+#define TPMS_MAC_FL   "5b:0a:00:00:9d:3b"
+#define TPMS_MAC_FR   "5a:34:00:00:b9:42"
+#define TPMS_MAC_RL   "5b:13:00:00:cd:30"
+#define TPMS_MAC_RR   "5a:39:00:00:f2:42"
+
+#define TIRE_FL     0
+#define TIRE_FR     1
+#define TIRE_RL     2
+#define TIRE_RR     3
+#define TIRE_COUNT  4
+
+#define TPMS_STALE_MS  120000UL
+#define TPMS_LOW_BAR     1.8f
+
+struct TireData {
+  float pressure;
+  float temperature;
+  bool  active;
+  unsigned long lastSeen;
+};
+
+TireData tpms[TIRE_COUNT];
+portMUX_TYPE tpmsMux = portMUX_INITIALIZER_UNLOCKED;
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// BLE Scan Callback & Task
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+class TpmsAdvertisedDeviceCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice advertisedDevice) override {
+    String addr = String(advertisedDevice.getAddress().toString().c_str());
+    addr.toLowerCase();
+
+    int idx = -1;
+    if      (addr == TPMS_MAC_FL) idx = 0;
+    else if (addr == TPMS_MAC_FR) idx = 1;
+    else if (addr == TPMS_MAC_RL) idx = 2;
+    else if (addr == TPMS_MAC_RR) idx = 3;
+    if (idx < 0) return;
+    if (!advertisedDevice.haveManufacturerData()) return;
+
+    String mfr = advertisedDevice.getManufacturerData();
+    if (mfr.length() < 5) return;
+
+    const uint8_t* d = (const uint8_t*)mfr.c_str();
+    float bar  = ((float)((d[3] << 8) | d[4]) / 10.0f * 0.0689476f) - 1.0f;
+    if (bar < 0.0f) bar = 0.0f;
+    float temp = (float)(int8_t)d[2];
+
+    portENTER_CRITICAL(&tpmsMux);
+    tpms[idx].pressure    = bar;
+    tpms[idx].temperature = temp;
+    tpms[idx].active      = true;
+    tpms[idx].lastSeen    = millis();
+    portEXIT_CRITICAL(&tpmsMux);
+  }
+};
+
+void tpmsScanTask(void* pvParameters) {
+  BLEDevice::init("ESP32-DASH");
+  BLEScan* pBLEScan = BLEDevice::getScan();
+  pBLEScan->setAdvertisedDeviceCallbacks(new TpmsAdvertisedDeviceCallbacks(), true);
+  pBLEScan->setActiveScan(false);
+  pBLEScan->setInterval(100);
+  pBLEScan->setWindow(99);
+  for (;;) {
+    pBLEScan->clearResults();
+    pBLEScan->start(5, false);
+    vTaskDelay(pdMS_TO_TICKS(300));
+  }
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// NeoPixel & Menu Globals
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+Adafruit_NeoPixel leds(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+Preferences prefs;
+
+unsigned int  rpm          = 0;
+unsigned int  rpmreal      = 0;
+int           wheelSpeed   = 0;
+int           coolantTemp  = 0;
+int           accelPedal   = 0;
+int           steeringAngle = 0;
+int           brakePressure = 0;
+
+unsigned long lastDisplayUpdate = 0;
+unsigned long lastCANtime       = 0;
+const unsigned long displayInterval = 50;
+
+int redline       = 6500;
+int startRpm      = 1000;
+int displayMode   = 0;
+int ledBrightness = 20;
+int ledDirection  = 0;
+int flashSpeed    = 100;
+
+#define DISPLAY_MODE_MAX  7
+
+enum State {
+  STATE_MAIN,
+  STATE_SET_STARTRPM,
+  STATE_SET_REDLINE,
+  STATE_SET_BRIGHTNESS,
+  STATE_SET_DIRECTION,
+  STATE_SET_FLASH,
+  STATE_SET_EXTRAS
+};
+State currentState = STATE_MAIN;
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Encoder Globals
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+volatile int encoderRawValue  = 0;
+int          lastEncoderValue = 0;
+
+unsigned long buttonDownTime     = 0;
+bool          isLongPressHandled = false;
+const unsigned long longPressDuration = 3000;
+unsigned long lastMenuActionTime = 0;
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// OLED
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT  64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Bitmaps 
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+const unsigned char logo_bmp [] PROGMEM = {
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x1f, 0xff, 0xff, 0xff, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x0f, 0xff, 0xe0, 0x00, 0x00, 0x00, 0x07, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x08, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x04, 0x20, 0x00, 0x00, 0x7f, 0xff, 0xff, 0xfc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x03, 0x60, 0xff, 0xff, 0xb0, 0x00, 0x01, 0x83, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x03, 0xc3, 0x80, 0x00, 0x90, 0x00, 0x00, 0x61, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x04, 0x83, 0x00, 0x00, 0x90, 0x00, 0x00, 0x30, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x0d, 0x81, 0x00, 0x00, 0x90, 0x00, 0x00, 0x0c, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x09, 0x00, 0x80, 0x00, 0x98, 0x00, 0x00, 0x06, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x12, 0x00, 0xc0, 0x00, 0xc8, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x26, 0x00, 0x40, 0x00, 0x48, 0x00, 0x00, 0x00, 0xc1, 0x80, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x24, 0x00, 0x20, 0x00, 0x48, 0x00, 0x00, 0x01, 0xe0, 0xc0, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x58, 0x00, 0x18, 0x00, 0x48, 0x00, 0x00, 0x02, 0x30, 0x20, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0xf0, 0x00, 0x0f, 0x00, 0x44, 0x00, 0x00, 0x06, 0x18, 0x10, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x03, 0x1e, 0x00, 0x00, 0xff, 0xff, 0xff, 0x00, 0x04, 0x1c, 0x08, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x02, 0x61, 0x80, 0x00, 0x00, 0x40, 0x00, 0xff, 0xff, 0xff, 0xff, 0xf0, 0x00, 0x00, 0x00,
+  0x00, 0x04, 0x80, 0x40, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x07, 0xf0, 0x0f, 0x80, 0x00, 0x00,
+  0x00, 0x05, 0x03, 0xc0, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x78, 0x00, 0x00,
+  0x00, 0x06, 0x0e, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x07, 0x00, 0x00,
+  0x00, 0x0e, 0x18, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x07, 0xf9, 0xc0, 0x00,
+  0x00, 0x0c, 0x20, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x06, 0x07, 0x20, 0x00,
+  0x00, 0x0c, 0x60, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x81, 0x98, 0x00,
+  0x00, 0x0f, 0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x60, 0x6c, 0x00,
+  0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x18, 0x34, 0x00,
+  0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x0c, 0x1e, 0x00,
+  0x00, 0x10, 0x01, 0xff, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x01, 0xff, 0x06, 0x09, 0x00,
+  0x00, 0x10, 0x07, 0x00, 0xc0, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0x06, 0x01, 0x83, 0xe5, 0x00,
+  0x00, 0x20, 0x0c, 0xff, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x19, 0xfe, 0x60, 0x3c, 0x80,
+  0x00, 0x20, 0x1b, 0x00, 0xd8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x36, 0x01, 0xb0, 0x00, 0x80,
+  0x00, 0x20, 0x34, 0x7c, 0x68, 0x00, 0x20, 0x00, 0x00, 0x00, 0x02, 0x28, 0xfc, 0x50, 0x00, 0x80,
+  0x00, 0x20, 0x29, 0xb5, 0x14, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x53, 0x4b, 0x28, 0x00, 0x40,
+  0x00, 0x20, 0x52, 0x34, 0xde, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x24, 0x48, 0x94, 0x10, 0x40,
+  0x00, 0x20, 0x54, 0x34, 0x4a, 0x00, 0x20, 0x00, 0x00, 0x00, 0x04, 0xa4, 0x48, 0x94, 0x3c, 0x40,
+  0x00, 0x20, 0xa7, 0x38, 0xea, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xce, 0x79, 0xcc, 0x23, 0x40,
+  0x00, 0x20, 0xac, 0xef, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x59, 0xde, 0x4a, 0x21, 0x40,
+  0x00, 0x20, 0xab, 0xdb, 0xa5, 0x00, 0x10, 0x00, 0x00, 0x00, 0x05, 0x53, 0xb7, 0x2a, 0x21, 0x40,
+  0x00, 0x20, 0xaf, 0xbb, 0xf5, 0x00, 0x08, 0x00, 0x00, 0x00, 0x09, 0x5f, 0x37, 0xea, 0x21, 0x40,
+  0x00, 0x10, 0xa8, 0xfa, 0x15, 0x00, 0x07, 0xff, 0xff, 0x80, 0x19, 0x50, 0xb4, 0x2a, 0x11, 0x40,
+  0x00, 0x18, 0xa8, 0x42, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x50, 0x84, 0x2a, 0x0e, 0x20,
+  0x00, 0x0f, 0xa0, 0xfd, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x49, 0xfa, 0x4a, 0x00, 0x60,
+  0x00, 0x00, 0x25, 0x6a, 0xab, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x2a, 0xdd, 0x5a, 0x03, 0xc0,
+  0x00, 0x00, 0x12, 0xa5, 0x49, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x17, 0x0a, 0x93, 0xfc, 0x00,
+  0x00, 0x00, 0x1b, 0x45, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1b, 0x45, 0x20, 0x00, 0x00,
+  0x00, 0x00, 0x08, 0xc7, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0xc6, 0x20, 0x00, 0x00,
+  0x00, 0x00, 0x06, 0x18, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x18, 0xc0, 0x00, 0x00,
+  0x00, 0x00, 0x03, 0x81, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x01, 0x80, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x7e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+const unsigned char tpmscar[] PROGMEM = {
+  0x0f, 0xff, 0xff, 0xf0, 0x0f, 0xbf, 0xfd, 0xf0, 0x1f, 0xbf, 0xfd, 0xf8, 0x1f, 0xbf, 0xfd, 0xf8,
+  0x1f, 0xbf, 0xfd, 0xf8, 0x3f, 0xbf, 0xfd, 0xfc, 0x3f, 0xbf, 0xfd, 0xfc, 0x3f, 0xbf, 0xfd, 0xfc,
+  0x3f, 0xbf, 0xfd, 0xfc, 0x3f, 0xbf, 0xfd, 0xfc, 0x3f, 0xbf, 0xfd, 0xfc, 0x3f, 0xbf, 0x85, 0xfc,
+  0x3f, 0xbf, 0x85, 0xfc, 0x3f, 0xbf, 0xfd, 0xfc, 0x3f, 0xff, 0xff, 0xfc, 0x1f, 0xff, 0xff, 0xf8,
+  0x1c, 0x00, 0x00, 0x38, 0x18, 0x00, 0x00, 0x18, 0x10, 0x00, 0x00, 0x08, 0x10, 0x00, 0x00, 0x08,
+  0x70, 0x00, 0x00, 0x0e, 0xf8, 0x00, 0x00, 0x1f, 0x1e, 0x00, 0x00, 0x78, 0x17, 0x0f, 0xf0, 0xe8,
+  0x13, 0xff, 0xff, 0xc8, 0x11, 0xff, 0xff, 0x88, 0x11, 0xff, 0xff, 0x88, 0x11, 0xf0, 0x0f, 0x88,
+  0x11, 0xf0, 0x0f, 0x88, 0x11, 0xf0, 0x0f, 0x88, 0x11, 0xc7, 0xf1, 0x88, 0x11, 0xc7, 0xf1, 0x88,
+  0x11, 0xc7, 0xf1, 0x88, 0x11, 0xc7, 0xf1, 0x88, 0x1f, 0xc7, 0xf1, 0xf8, 0x11, 0xf0, 0x0f, 0x88,
+  0x11, 0xf0, 0x0f, 0x88, 0x31, 0xc0, 0x03, 0x8c, 0x31, 0xc7, 0xf1, 0x8c, 0x31, 0xc7, 0xf1, 0x8c,
+  0x31, 0xc7, 0xf1, 0x8c, 0x31, 0xc7, 0xf1, 0x8c, 0x31, 0xc0, 0x01, 0x8c, 0x31, 0xf0, 0x0f, 0x8c,
+  0x31, 0xf0, 0x0f, 0x8c, 0x31, 0xff, 0xff, 0x8c, 0x31, 0xff, 0xff, 0x8c, 0x31, 0xff, 0xff, 0x8c,
+  0x3b, 0x80, 0x01, 0xdc, 0x3f, 0x00, 0x00, 0xfc, 0x3f, 0x00, 0x00, 0xfc, 0x1f, 0x00, 0x00, 0xf8,
+  0x1e, 0x00, 0x00, 0x78, 0x1f, 0xe0, 0x07, 0xf8, 0x1f, 0xff, 0xff, 0xf8, 0x0f, 0xff, 0xff, 0xf0
+};
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Encoder ISR
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+const int8_t encoder_states[] = {0,-1,1,0,1,0,0,-1,-1,0,0,1,0,1,-1,0};
+
+void IRAM_ATTR readEncoderISR() {
+  static uint8_t old_AB = 0;
+  old_AB <<= 2;
+  old_AB |= ((digitalRead(ENC_DT) << 1) | digitalRead(ENC_CLK));
+  old_AB &= 0x0f;
+  int change = encoder_states[old_AB];
+  if (change != 0) encoderRawValue += change;
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Utility
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+int centerTextX(String text, int textSize = 1) {
+  int16_t x1, y1; uint16_t w, h;
+  display.setTextSize(textSize);
+  display.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+  return (SCREEN_WIDTH - w) / 2;
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Persistent settings (NVS)
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void saveSettings() {
+  prefs.begin("dash", false);
+  prefs.putInt("redline",  redline);
+  prefs.putInt("startrpm", startRpm);
+  prefs.putInt("mode",     displayMode);
+  prefs.putInt("bright",   ledBrightness);
+  prefs.putInt("dir",      ledDirection);
+  prefs.putInt("flash",    flashSpeed);
+  prefs.putBool("extras",  showExtras); // Toggles diagnostic pages
+  prefs.end();
+}
+
+void loadSettings() {
+  prefs.begin("dash", true);
+  redline       = prefs.getInt("redline",  6500);
+  startRpm      = prefs.getInt("startrpm", 1000);
+  displayMode   = prefs.getInt("mode",     0);
+  ledBrightness = prefs.getInt("bright",   20);
+  ledDirection  = prefs.getInt("dir",      0);
+  flashSpeed    = prefs.getInt("flash",    100);
+  showExtras    = prefs.getBool("extras",  true);
+  prefs.end();
+  leds.setBrightness(ledBrightness);
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Display Functions
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void showMenu() {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  String header = "", value = "";
+  switch (currentState) {
+    case STATE_SET_STARTRPM:   header = "START RPM"; value = String(startRpm);                        break;
+    case STATE_SET_REDLINE:    header = "REDLINE";   value = String(redline);                         break;
+    case STATE_SET_BRIGHTNESS: header = "BRIGHT";    value = String(ledBrightness);                   break;
+    case STATE_SET_DIRECTION:  header = "LED DIR";   value = (ledDirection == 0) ? "L->R" : "R->L";   break;
+    case STATE_SET_FLASH:      header = "FLASH MS";  value = String(flashSpeed) + "ms";               break;
+    case STATE_SET_EXTRAS:     header = "BRAKE&DIR";  value = showExtras ? "ON" : "OFF";               break;
+    default: break;
+  }
+  display.setCursor(centerTextX(header, 2), 5);
+  display.print(header);
+  display.setTextSize(1);
+  display.setCursor(10, 55);
+  display.print("< Rotate >");
+  display.setTextSize(3);
+  display.setCursor(centerTextX(value, 3), 28);
+  display.print(value);
+  display.display();
+}
+
+void showTpmsPage() {
+  TireData localTpms[TIRE_COUNT];
+  unsigned long now = millis();
+  portENTER_CRITICAL(&tpmsMux);
+  for (int i = 0; i < TIRE_COUNT; i++) {
+    if (tpms[i].active && (now - tpms[i].lastSeen > TPMS_STALE_MS))
+      tpms[i].active = false;
+    localTpms[i] = tpms[i];
+  }
+  portEXIT_CRITICAL(&tpmsMux);
+
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.drawBitmap(48, 8, tpmscar, 32, 56, SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(2,   2); display.print(localTpms[TIRE_FL].active ? localTpms[TIRE_FL].pressure : 0.0f, 1);
+  display.setCursor(92,  2); display.print(localTpms[TIRE_FR].active ? localTpms[TIRE_FR].pressure : 0.0f, 1);
+  display.setCursor(2,  48); display.print(localTpms[TIRE_RL].active ? localTpms[TIRE_RL].pressure : 0.0f, 1);
+  display.setCursor(92, 48); display.print(localTpms[TIRE_RR].active ? localTpms[TIRE_RR].pressure : 0.0f, 1);
+
+  display.setTextSize(1);
+  display.setCursor(55, 0);
+  display.print("BAR");
+
+  char buf[14];
+  for (int i = 0; i < TIRE_COUNT; i++) {
+    bool isLeft = (i == TIRE_FL || i == TIRE_RL);
+    bool isTop  = (i == TIRE_FL || i == TIRE_FR);
+    int  ty     = isTop ? 20 : 37;
+    display.setTextSize(1);
+    if (!localTpms[i].active) {
+      display.setCursor(isLeft ? 2 : 110, ty);
+      display.print("--C");
+      continue;
+    }
+    snprintf(buf, sizeof(buf), "%dC", (int)localTpms[i].temperature);
+    if (isLeft) { display.setCursor(2, ty); }
+    else        { display.setCursor(128 - (int)strlen(buf) * 6, ty); }
+    display.print(buf);
+  }
+
+  display.setTextSize(2);
+  for (int i = 0; i < TIRE_COUNT; i++) {
+    if (localTpms[i].active && localTpms[i].pressure < TPMS_LOW_BAR) {
+      int wx = (i == TIRE_FL || i == TIRE_RL) ? 2   : 120;
+      int wy = (i == TIRE_FL || i == TIRE_FR) ? 2   : 48;
+      display.setCursor(wx, wy);
+      display.print("!");
+    }
+  }
+
+  display.drawLine(1,  46, 35,  46, SSD1306_WHITE);
+  display.drawLine(0,  17, 35,  17, SSD1306_WHITE);
+  display.drawLine(92, 17, 127, 17, SSD1306_WHITE);
+  display.drawLine(93, 46, 127, 46, SSD1306_WHITE);
+  display.display();
+}
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Brake Pressure Page (displayMode 5)
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void showBrakePage(int rawPressure) {
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(centerTextX("BRAKE:", 2), 8);
+  display.print("BRAKE:");
+
+  // Large value, same y=33 as SPEED/COOLANT/GAS pages
+  String s = String(rawPressure);
+  display.setTextSize(3);
+  display.setCursor(centerTextX(s, 3), 27);
+  display.print(s);
+
+  // Horizontal progress bar (2px from border edges)
+  const int BAR_Y = 54;
+  const int BAR_H = 6;
+  const int BAR_L = 4;
+  const int BAR_R = 124;
+  display.drawRect(BAR_L, BAR_Y, BAR_R - BAR_L, BAR_H, SSD1306_WHITE);
+  int fillPx = (int)((long)rawPressure * (BAR_R - BAR_L - 2) / 255);
+  fillPx = constrain(fillPx, 0, BAR_R - BAR_L - 2);
+  if (fillPx > 0)
+    display.fillRect(BAR_L + 1, BAR_Y + 1, fillPx, BAR_H - 2, SSD1306_WHITE);
+
+  display.display();
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Steering Angle Page (displayMode 6)
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void showSteeringPage(int angleDeg) {
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(2);
+  display.setCursor(centerTextX("STEERING:", 2), 8);
+  display.print("STEERING:");
+
+  // Direction arrow + degrees, same y=33 as other big-value pages
+  const char* arrow = (angleDeg < -5) ? ">" : (angleDeg > 5) ? "<" : " ";
+  String valStr = String(arrow) + String(abs(angleDeg)) + (char)247;
+  display.setTextSize(3);
+  display.setCursor(centerTextX(valStr, 3), 27);
+  display.print(valStr);
+
+  // Centred split bar at the bottom
+  const int BAR_Y   = 54;
+  const int BAR_H   = 6;
+  const int BAR_L   = 4;
+  const int BAR_R   = 124;
+  const int BAR_MID = (BAR_L + BAR_R) / 2;
+  const int MAX_DEG = 495;
+
+  display.drawRect(BAR_L, BAR_Y, BAR_R - BAR_L, BAR_H, SSD1306_WHITE);
+  display.drawFastVLine(BAR_MID, BAR_Y, BAR_H, SSD1306_WHITE);
+
+  int fillPx = (int)((long)abs(angleDeg) * (BAR_MID - BAR_L - 1) / MAX_DEG);
+  fillPx = constrain(fillPx, 0, BAR_MID - BAR_L - 1);
+
+  if (angleDeg < 0)       // right turn â fill right half
+    display.fillRect(BAR_MID + 1, BAR_Y + 1, fillPx, BAR_H - 2, SSD1306_WHITE);
+  else if (angleDeg > 0)  // left turn  â fill left half
+    display.fillRect(BAR_MID - fillPx, BAR_Y + 1, fillPx, BAR_H - 2, SSD1306_WHITE);
+
+  display.display();
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Main display dispatcher
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void showDisplay(int rpmVal, int spdVal, int tempVal, int gasVal,
+                 int steerVal, int brakeVal) {
+  display.ssd1306_command(SSD1306_SETCONTRAST);
+  display.ssd1306_command(0x10); // low contrast, reduces charge pump load
+  display.clearDisplay(); 
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+
+  switch (displayMode) {
+    case 0:
+      display.setCursor(0,  0); display.print("RPM:"); display.println(rpmVal);
+      display.setCursor(0, 15); display.print("SPD:"); display.print(spdVal);  display.println("kmh");
+      display.setCursor(0, 30); display.print("H2O:"); display.print(tempVal); display.write(247); display.println("C");
+      display.setCursor(0, 45); display.print("GAS:"); display.print(gasVal);  display.println("%");
+      break;
+
+    case 1: {
+  display.setTextSize(2);
+  display.setCursor(centerTextX("RPM:", 2), 8);
+  display.print("RPM:");
+  String s = String(rpmVal);
+  display.setTextSize(3);
+  display.setCursor(centerTextX(s, 3), 27);
+  display.print(s);
+
+  // Progress bar
+  const int BAR_Y = 54;
+  const int BAR_H = 6;
+  const int BAR_L = 4;
+  const int BAR_R = 124;
+  display.drawRect(BAR_L, BAR_Y, BAR_R - BAR_L, BAR_H, SSD1306_WHITE);
+  int fillPx = map(constrain(rpmVal, startRpm, redline), startRpm, redline, 0, BAR_R - BAR_L - 2);
+  if (fillPx > 0)
+    display.fillRect(BAR_L + 1, BAR_Y + 1, fillPx, BAR_H - 2, SSD1306_WHITE);
+  break;
+      /*
+      display.drawBitmap(0, (SCREEN_HEIGHT - 64) / 2, epd_bitmap_rpm_gauge, 128, 64, SSD1306_WHITE);
+      if (rpmVal > 0) {
+        int w = rpmVal / 62;
+        if (w > 110) w = 110;
+        display.fillRect(8, 34, w, 25, SSD1306_WHITE);
+      }
+      break;*/
+    }
+
+    case 2: {
+      display.setTextSize(2);
+      display.setCursor(centerTextX("SPEED:", 2), 8);
+      display.print("SPEED:");
+      String s = String(spdVal) + "kmh";
+      display.setTextSize(3);
+      display.setCursor(centerTextX(s, 3), 27);
+      display.print(s);
+      break;
+    }
+
+    case 3: {
+  display.setTextSize(2);
+  display.setCursor(centerTextX("COOLANT:", 2), 8);
+  display.print("COOLANT:");
+  String s = String(tempVal) + (char)247 + "C";
+  display.setTextSize(3);
+  display.setCursor(centerTextX(s, 3), 27);
+  display.print(s);
+
+  const int BAR_Y = 54, BAR_H = 6, BAR_L = 4, BAR_R = 124;
+  display.drawRect(BAR_L, BAR_Y, BAR_R - BAR_L, BAR_H, SSD1306_WHITE);
+  int fillPx = map(constrain(tempVal, 40, 130), 40, 130, 0, BAR_R - BAR_L - 2);
+  if (fillPx > 0)
+  display.fillRect(BAR_L + 1, BAR_Y + 1, fillPx, BAR_H - 2, SSD1306_WHITE);
+  break;
+}
+
+case 4: {
+  display.setTextSize(2);
+  display.setCursor(centerTextX("GAS:", 2), 8);
+  display.print("GAS:");
+  String s = String(gasVal) + "%";
+  display.setTextSize(3);
+  display.setCursor(centerTextX(s, 3), 27);
+  display.print(s);
+
+  // Bar: 0â100% throttle
+  const int BAR_Y = 54, BAR_H = 6, BAR_L = 4, BAR_R = 124;
+  display.drawRect(BAR_L, BAR_Y, BAR_R - BAR_L, BAR_H, SSD1306_WHITE);
+  int fillPx = map(constrain(gasVal, 0, 100), 0, 100, 0, BAR_R - BAR_L - 2);
+  if (fillPx > 0)
+    display.fillRect(BAR_L + 1, BAR_Y + 1, fillPx, BAR_H - 2, SSD1306_WHITE);
+  break;
+}
+
+    case 5:
+      showBrakePage(brakeVal);
+      return; 
+
+    case 6:
+      showSteeringPage(steerVal);
+      return; 
+
+    case 7:
+      showTpmsPage();
+      return; 
+  }
+  display.display();
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Shift lights & Startup
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void updateShiftLights(int currentRpm) {
+  leds.clear();
+  if (currentRpm < startRpm) { leds.show(); return; }
+
+  int lit = map(currentRpm, startRpm, redline, 0, NUM_LEDS);
+  lit = constrain(lit, 0, NUM_LEDS);
+
+  if (currentRpm >= redline) {
+    if ((millis() / flashSpeed) % 2 == 0)
+      for (int i = 0; i < NUM_LEDS; i++)
+        leds.setPixelColor(i, leds.Color(255, 255, 255));
+  } else {
+    for (int i = 0; i < lit; i++) {
+      int px = (ledDirection == 1) ? (NUM_LEDS - 1 - i) : i;
+      if      (i < 3) leds.setPixelColor(px, leds.Color(0,   255, 0));
+      else if (i < 6) leds.setPixelColor(px, leds.Color(255, 165, 0));
+      else            leds.setPixelColor(px, leds.Color(255, 0,   0));
+    }
+  }
+  leds.show();
+}
+
+void startupSequence() {
+    // --- TRACEABILITY SCREEN ---
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 5);
+  display.print("HW Ver : "); display.println(HW_VERSION);
+  display.print("SW Ver : "); display.println(SW_VERSION);
+  display.println();
+  display.print("Flashed: "); display.println(__DATE__);
+  display.print("Time   : "); display.println(__TIME__);
+  display.display();
+  delay(500); 
+  // ---------------------------
+
+  for (int i = 0; i < NUM_LEDS; i++) {
+    leds.setPixelColor(i, leds.Color(50, 0, 0));
+    leds.show();
+    delay(40);
+  }
+  for (int x = -128; x <= 0; x += 8) {
+    display.clearDisplay();
+    display.drawBitmap(x, 0, logo_bmp, 128, 64, SSD1306_WHITE);
+    display.display();
+  }
+  delay(1000);
+
+  leds.clear(); leds.show();
+  delay(500);
+  for (int x = 0; x <= 128; x += 8) {
+    display.clearDisplay();
+    display.drawBitmap(x, 0, logo_bmp, 128, 64, SSD1306_WHITE);
+    display.display();
+  }
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// SETUP
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(ENC_CLK, INPUT_PULLUP);
+  pinMode(ENC_DT,  INPUT_PULLUP);
+  pinMode(ENC_SW,  INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENC_CLK), readEncoderISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_DT),  readEncoderISR, CHANGE);
+
+  leds.begin();
+  loadSettings();
+  displayMode = 0;
+  leds.show();
+
+  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+  Wire.setClock(400000);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED Init failed!");
+    delay(3000);
+    ESP.restart();
+  }
+  display.clearDisplay();
+  display.display();
+
+  display.ssd1306_command(0xD5);
+  display.ssd1306_command(0xF0);
+
+  // ââ MCP2515 ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, CAN_CS);
+  CAN0.reset();
+
+  if (CAN0.setBitrate(CAN_500KBPS, MCP_8MHZ) == MCP2515::ERROR_OK)
+    Serial.println("MCP2515 bitrate OK");
+  else
+    Serial.println("MCP2515 setBitrate FAILED");
+
+  CAN0.setFilterMask(MCP2515::MASK0, false, 0x7FF);
+  CAN0.setFilter(MCP2515::RXF0, false, COOLANT_CAN_ID);
+  CAN0.setFilter(MCP2515::RXF1, false, COOLANT_CAN_ID);
+
+  CAN0.setFilterMask(MCP2515::MASK1, false, 0x000);
+  CAN0.setFilter(MCP2515::RXF2, false, 0x000);
+  CAN0.setFilter(MCP2515::RXF3, false, 0x000);
+  CAN0.setFilter(MCP2515::RXF4, false, 0x000);
+  CAN0.setFilter(MCP2515::RXF5, false, 0x000);
+  Serial.println("MCP2515 RX filters set");
+
+  if (CAN0.setNormalMode() == MCP2515::ERROR_OK)
+    Serial.println("MCP2515 normal mode OK");
+  else
+    Serial.println("MCP2515 setNormalMode FAILED");
+
+  // ââ Init TPMS âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+  for (int i = 0; i < TIRE_COUNT; i++)
+    tpms[i] = { 0.0f, 0.0f, false, 0 };
+
+  startupSequence();
+
+  xTaskCreatePinnedToCore(tpmsScanTask, "tpmsTask", 4096, nullptr, 1, nullptr, 0);
+  Serial.println("BLE TPMS task started.");
+}
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// Demo / fake data (used when CAN bus is not alive)
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+int rpmfals = 0, spdfals = 0, tempfals = 0, gasfals = 0;
+int steerfals = 0, brakefals = 0;
+int   fakeDir = 1, fakeI = 1;
+int   fakeSteerDir = 1, fakeSteer = 0;
+unsigned long lastFakeUpdate = 0;
+const unsigned long fakeInterval = 2;
+
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+// LOOP
+// âââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+void loop() {
+
+  // ââ Encoder â menu navigation âââââââââââââââââââââââââââââââââââââââââââââ
+  int currentPos = encoderRawValue / 4;
+  if (currentPos != lastEncoderValue) {
+    int delta = currentPos - lastEncoderValue;
+    lastEncoderValue = currentPos;
+
+    if (currentState == STATE_MAIN) {
+      displayMode += delta;
+      if (displayMode > DISPLAY_MODE_MAX) displayMode = 0;
+      if (displayMode < 0)                displayMode = DISPLAY_MODE_MAX;
+      
+      // --- Skip logic for diagnostic pages ---
+      if (!showExtras) {
+        if (displayMode == 5 || displayMode == 6) {
+          if (delta > 0) displayMode = 7; // Skip forward past 5 and 6 to TPMS
+          else           displayMode = 4; // Skip backward past 6 and 5 to GAS
+        }
+      }
+    }
+    else if (currentState == STATE_SET_REDLINE) {
+      redline += delta * 100;
+      redline = constrain(redline, startRpm + 500, 12000);
+    }
+    else if (currentState == STATE_SET_STARTRPM) {
+      startRpm += delta * 100;
+      startRpm = constrain(startRpm, 500, redline - 500);
+    }
+    else if (currentState == STATE_SET_BRIGHTNESS) {
+      ledBrightness += delta * 5;
+      ledBrightness = constrain(ledBrightness, 5, 255);
+      leds.setBrightness(ledBrightness);
+      leds.show();
+    }
+    else if (currentState == STATE_SET_DIRECTION) {
+      ledDirection = (delta > 0) ? 1 : 0;
+    }
+    else if (currentState == STATE_SET_FLASH) {
+      flashSpeed += delta * 10;
+      flashSpeed = constrain(flashSpeed, 10, 500);
+    }
+    else if (currentState == STATE_SET_EXTRAS) {
+      if (delta != 0) {
+        showExtras = !showExtras;
+        if (!showExtras && (displayMode == 5 || displayMode == 6)) {
+          displayMode = 0; 
+        }
+      }
+    }
+  }
+
+  // ââ Button ââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+  if (digitalRead(ENC_SW) == LOW) {
+    if (buttonDownTime == 0) {
+      buttonDownTime     = millis();
+      isLongPressHandled = false;
+    }
+    if (millis() - buttonDownTime > longPressDuration && !isLongPressHandled) {
+      display.clearDisplay();
+      display.setTextColor(SSD1306_WHITE);
+      display.setTextSize(2);
+      display.setCursor(centerTextX("RESET...", 2), 24);
+      display.print("RESET...");
+      display.display();
+      delay(1000);
+      ESP.restart();
+      isLongPressHandled = true;
+    }
+  } else {
+    if (buttonDownTime != 0) {
+      if (millis() - buttonDownTime < longPressDuration && !isLongPressHandled) {
+        if (millis() - lastMenuActionTime > 200) {
+          lastMenuActionTime = millis();
+          switch (currentState) {
+            case STATE_MAIN:           currentState = STATE_SET_STARTRPM;   break;
+            case STATE_SET_STARTRPM:   saveSettings(); currentState = STATE_SET_REDLINE;    break;
+            case STATE_SET_REDLINE:    saveSettings(); currentState = STATE_SET_BRIGHTNESS; break;
+            case STATE_SET_BRIGHTNESS: saveSettings(); currentState = STATE_SET_DIRECTION;  break;
+            case STATE_SET_DIRECTION:  saveSettings(); currentState = STATE_SET_FLASH;      break;
+            case STATE_SET_FLASH:      saveSettings(); currentState = STATE_SET_EXTRAS;     break; 
+            case STATE_SET_EXTRAS:     saveSettings(); currentState = STATE_MAIN;           break; 
+          }
+        }
+      }
+      buttonDownTime = 0;
+    }
+  }
+
+  // ââ Read CAN messages ââââââââââââââââââââââââââââââââââââââââââââââââââââââ
+  while (CAN0.readMessage(&canMsg) == MCP2515::ERROR_OK) {
+    lastCANtime      = millis();
+    uint32_t id      = canMsg.can_id;
+    uint8_t  dlc     = canMsg.can_dlc;
+    const uint8_t* d = canMsg.data;
+
+    if (id == RPM_CAN_ID && dlc >= 3) {
+      rpm     = ((uint16_t)d[1] << 8) | d[2];
+      rpmreal = rpm / 4;
+    }
+    else if (id == ACCEL_CAN_ID && dlc >= 2) {
+      accelPedal = (int)(d[1] * 100.0f / 255.0f);
+    }
+    else if (id == STEERING_CAN_ID && dlc >= 4) {
+      uint16_t rawSteer = ((uint16_t)d[2] << 8) | d[3];
+      steeringAngle = (int)((rawSteer - 32768) / 10.0f);
+    }
+    else if (id == BRAKE_CAN_ID && dlc >= 8) {
+      int16_t rawBrake = ((int16_t)d[6] << 8) | d[7];
+      brakePressure = (int)((rawBrake / 3.2f) / 100.0f);
+    }
+    else if (id == WHEEL_CAN_ID && dlc >= 8) {
+      float fr = ((uint16_t)d[0] << 8 | d[1]) * 0.0276923f;
+      float fl = ((uint16_t)d[2] << 8 | d[3]) * 0.0276923f;
+      float rr = ((uint16_t)d[4] << 8 | d[5]) * 0.0276923f;
+      float rl = ((uint16_t)d[6] << 8 | d[7]) * 0.0276923f;
+      wheelSpeed = (int)((fr + fl + rr + rl) / 4.0f);
+    }
+    else if (id == COOLANT_CAN_ID && dlc >= 2) {
+      coolantTemp = (int)d[1] - 40;
+    }
+  }
+
+  // ââ Demo / fake data (when CAN bus not alive) âââââââââââââââââââââââââââââ
+  if (millis() - lastFakeUpdate >= fakeInterval) {
+    lastFakeUpdate = millis();
+
+    fakeI += fakeDir;
+    if (fakeI >= (redline + 500)) fakeDir = -1;
+    if (fakeI <= 0)               fakeDir =  1;
+    rpmfals  = fakeI;
+    spdfals  = fakeI / 35;
+    tempfals = 40 + fakeI / 77;
+    gasfals  = fakeI / 70;
+
+    fakeSteer += fakeSteerDir * 2;
+    if (fakeSteer >=  490) fakeSteerDir = -1;
+    if (fakeSteer <= -490) fakeSteerDir =  1;
+    steerfals = fakeSteer;
+
+    brakefals = (int)((long)fakeI * 255 / (redline + 500));
+  }
+
+  // ââ Refresh OLED + LEDs âââââââââââââââââââââââââââââââââââââââââââââââââââ
+  if (millis() - lastDisplayUpdate >= displayInterval) {
+    lastDisplayUpdate = millis();
+
+    if (currentState != STATE_MAIN) {
+      showMenu();
+      if (currentState == STATE_SET_BRIGHTNESS || currentState == STATE_SET_DIRECTION)
+        updateShiftLights(redline - 500);
+      else if (currentState == STATE_SET_FLASH)
+        updateShiftLights(redline + 100);
+      else if (currentState == STATE_SET_REDLINE || currentState == STATE_SET_STARTRPM)
+        updateShiftLights(redline - 200);
+      else {
+        leds.clear(); leds.show();
+      }
+    } else {
+      bool canAlive  = (millis() - lastCANtime < 10000);
+      int  dispRpm   = canAlive ? rpmreal       : rpmfals;
+      int  dispSpd   = canAlive ? wheelSpeed    : spdfals;
+      int  dispTemp  = canAlive ? coolantTemp   : tempfals;
+      int  dispGas   = canAlive ? accelPedal    : gasfals;
+      int  dispSteer = canAlive ? steeringAngle : steerfals;
+      int  dispBrake = canAlive ? brakePressure : brakefals;
+
+      showDisplay(dispRpm, dispSpd, dispTemp, dispGas, dispSteer, dispBrake);
+      updateShiftLights(dispRpm);
+    }
+  }
+}
